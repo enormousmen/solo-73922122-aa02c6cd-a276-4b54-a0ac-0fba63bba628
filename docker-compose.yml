@@ -1,0 +1,20 @@
+services:
+  filelock-demo:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      GRACE_SECONDS: "30"   # 重启后原持有区间的暂留时长
+      FILE_SIZE: "256"      # 备份镜像大小(仅首次建库时生效)
+    volumes:
+      - demo-data:/data     # SQLite 落盘,重启后字节与锁表仍在
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/state', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  demo-data:
