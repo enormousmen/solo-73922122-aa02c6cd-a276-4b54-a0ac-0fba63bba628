@@ -9,7 +9,7 @@ RUN useradd -r -u 10001 app && mkdir -p /data && chown -R app:app /data
 USER app
 
 ENV DB_PATH=/data/demo.db \
-    FILE_SIZE=256 \
+    FILE_SIZE=8192 \
     GRACE_SECONDS=30 \
     PORT=8000
 

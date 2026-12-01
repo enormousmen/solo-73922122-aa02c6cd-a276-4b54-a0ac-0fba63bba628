@@ -3,4 +3,5 @@ data/
 __pycache__/
 *.pyc
 test_flow.py
+test_storage.py
 README.md

@@ -12,6 +12,12 @@ SQLite 持久化文件字节与锁表,语义如下:
   逾期未换领,区间自动释放。
 * 写入:提交时校验锁号仍有效(active)且其区间覆盖全部待写字节,
   否则拒绝并保留原内容。
+
+存储:镜像按 4096 字节定长块存于 file_blocks(每行一块,BLOB)。
+块长 = 单次写入上限,故任意一笔写入最多跨 2 块、每笔写事务最多改动
+2 行镜像数据;反复覆盖同一区间只更新同样的块行,行数不随写入次数增长。
+旧版逐字节表 file_bytes 保留兼容:读时块表优先、缺块回落旧表;写时把
+块外旧字节并入新块,旧数据卷无需整盘转换即可接着读写。
 """
 import os
 import re
@@ -21,7 +27,7 @@ import time
 
 from flask import Flask, g, jsonify, request
 
-FILE_SIZE = int(os.environ.get("FILE_SIZE", "256"))      # 新库初始化时的镜像大小
+FILE_SIZE = int(os.environ.get("FILE_SIZE", "8192"))     # 新库初始化时的镜像大小
 GRACE_SECONDS = float(os.environ.get("GRACE_SECONDS", "30"))
 DB_PATH = os.environ.get(
     "DB_PATH",
@@ -29,6 +35,7 @@ DB_PATH = os.environ.get(
 )
 PORT = int(os.environ.get("PORT", "8000"))
 MAX_WRITE = 4096
+BLOCK_SIZE = MAX_WRITE  # 定长块 = 单次写入上限 ⇒ 任意一笔写入最多跨 2 块
 HEX_RE = re.compile(r"^[0-9a-fA-F]*$")
 
 app = Flask(__name__)
@@ -40,7 +47,11 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS file_bytes (
+CREATE TABLE IF NOT EXISTS file_blocks (
+  blk  INTEGER PRIMARY KEY CHECK (blk >= 0),  -- 块号 = 偏移 / BLOCK_SIZE
+  data BLOB NOT NULL                          -- 该块完整字节(末块按镜像大小截短)
+);
+CREATE TABLE IF NOT EXISTS file_bytes (       -- 旧版逐字节存储,仅为兼容旧卷保留
   off INTEGER PRIMARY KEY CHECK (off >= 0),
   val INTEGER NOT NULL CHECK (val BETWEEN 0 AND 255)
 );
@@ -175,18 +186,24 @@ def get_int(d, key):
 # ---------------------------------------------------------------- 启动恢复
 
 def init_db():
+    """建库并确定镜像大小:meta 记录优先,其次旧卷逐字节行数,最后 FILE_SIZE。
+
+    旧卷识别只写一行 meta(O(1)),不搬动逐字节数据,旧卷无需整盘转换。
+    """
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     db = connect()
     try:
         db.executescript(SCHEMA)
-        if db.execute("SELECT COUNT(*) FROM file_bytes").fetchone()[0] == 0:
-            db.executemany(
-                "INSERT INTO file_bytes(off, val) VALUES (?, 0)",
-                [(i,) for i in range(FILE_SIZE)],
-            )
+        row = db.execute("SELECT value FROM meta WHERE key='file_size'").fetchone()
+        if row is not None:
+            size = int(row[0])
+        else:
+            legacy = db.execute("SELECT COUNT(*) FROM file_bytes").fetchone()[0]
+            size = legacy if legacy > 0 else FILE_SIZE  # 旧卷以逐字节行数为准
+            db.execute("INSERT INTO meta(key, value) VALUES ('file_size', ?)", (str(size),))
         db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('next_token', '1')")
         db.commit()
-        return db.execute("SELECT COUNT(*) FROM file_bytes").fetchone()[0]
+        return size
     finally:
         db.close()
 
@@ -204,6 +221,60 @@ def boot():
 
 
 boot()  # 模块加载即执行,保证任何请求到达前完成恢复
+
+
+# ---------------------------------------------------------------- 镜像存储
+
+def block_span(blk):
+    """块 blk 覆盖的字节区间 [start, end)(末块按镜像大小截短)。"""
+    start = blk * BLOCK_SIZE
+    return start, min(start + BLOCK_SIZE, SIZE)
+
+
+def read_block(db, blk):
+    """读单块:块表优先;缺块回落旧卷逐字节行;都没有则补零。"""
+    start, end = block_span(blk)
+    row = db.execute("SELECT data FROM file_blocks WHERE blk=?", (blk,)).fetchone()
+    if row is not None:
+        return bytes(row["data"])[: end - start].ljust(end - start, b"\0")
+    buf = bytearray(end - start)
+    for r in db.execute(
+            "SELECT off, val FROM file_bytes WHERE off>=? AND off<?", (start, end)):
+        buf[r["off"] - start] = r["val"]
+    return bytes(buf)
+
+
+def read_image(db):
+    """拼出完整镜像:旧卷逐字节行垫底,块表覆盖在上(块行更新,优先)。"""
+    buf = bytearray(SIZE)
+    for r in db.execute("SELECT off, val FROM file_bytes WHERE off<?", (SIZE,)):
+        buf[r["off"]] = r["val"]
+    for r in db.execute("SELECT blk, data FROM file_blocks"):
+        start, end = block_span(r["blk"])
+        buf[start:end] = bytes(r["data"])[: end - start].ljust(end - start, b"\0")
+    return bytes(buf)
+
+
+def store_blocks(db, offset, payload):
+    """把 [offset, offset+len(payload)) 落盘,返回 (改动行数, 涉及块号)。
+
+    单块写 = 1 行 upsert,跨块写 = 2 行 upsert,无删除;块外字节先按现状
+    读出再拼接,范围外字节(含旧卷尚未转换的逐字节行)原值保留。
+    """
+    end = offset + len(payload)
+    blks = sorted({offset // BLOCK_SIZE, (end - 1) // BLOCK_SIZE})
+    before = db.total_changes
+    for blk in blks:
+        start, blk_end = block_span(blk)
+        cur = bytearray(read_block(db, blk))
+        lo, hi = max(offset, start), min(end, blk_end)
+        cur[lo - start: hi - start] = payload[lo - offset: hi - offset]
+        db.execute(
+            "INSERT INTO file_blocks(blk, data) VALUES (?,?) "
+            "ON CONFLICT(blk) DO UPDATE SET data=excluded.data",
+            (blk, bytes(cur)),
+        )
+    return db.total_changes - before, blks
 
 
 # ---------------------------------------------------------------- API
@@ -350,13 +421,15 @@ def api_write():
                           f"不覆盖 [{offset},{end});原内容保留")
                 return err(f"写入拒绝:锁号区间 [{lock['start_off']},{lock['end_off']})"
                            f"未覆盖全部待写字节 [{offset},{end});原内容保留", 409)
-            db.executemany(
-                "UPDATE file_bytes SET val=? WHERE off=?",
-                [(b, offset + i) for i, b in enumerate(payload)],
-            )
-            log_event(db, agent, "写入", f"锁号 {token} @ {offset} +{len(payload)}B")
+            changed, blks = store_blocks(db, offset, payload)
+            blk_txt = ",".join(str(b) for b in blks)
+            log_event(db, agent, "写入",
+                      f"锁号 {token} @ {offset} +{len(payload)}B "
+                      f"(块 {blk_txt},镜像改动 {changed} 行)")
             return jsonify({"ok": True, "written": len(payload), "offset": offset,
-                            "message": f"已写入 {len(payload)} 字节 @ {offset}"})
+                            "rows_changed": changed,
+                            "message": f"已写入 {len(payload)} 字节 @ {offset}"
+                                       f"(块 {blk_txt},镜像改动 {changed} 行)"})
 
 
 @app.post("/api/restart")
@@ -373,13 +446,14 @@ def api_restart():
 
 @app.post("/api/reset")
 def api_reset():
-    """清空文件字节与锁表(锁号计数保持单调,便于演示)。"""
+    """清空镜像数据与锁表(锁号计数保持单调,便于演示);清后全盘读零。"""
     with MUTEX:
         db = get_db()
         with db:
             db.execute("DELETE FROM locks")
-            db.execute("UPDATE file_bytes SET val=0")
-            log_event(db, None, "清空", "文件字节清零,锁表清空(锁号计数保持单调递增)")
+            db.execute("DELETE FROM file_blocks")
+            db.execute("DELETE FROM file_bytes")  # 旧卷遗留的逐字节行一并清掉
+            log_event(db, None, "清空", "镜像数据与锁表清空(锁号计数保持单调递增)")
     return jsonify({"ok": True, "message": "已清空文件与锁表"})
 
 
@@ -392,13 +466,15 @@ def api_state():
         now_ts = time.time()
         locks = db.execute("SELECT * FROM locks ORDER BY token DESC LIMIT 50").fetchall()
         events = db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100").fetchall()
-        data = db.execute("SELECT val FROM file_bytes ORDER BY off").fetchall()
         return jsonify({
             "ok": True,
             "now": now_ts,
             "file_size": SIZE,
             "grace_seconds": GRACE_SECONDS,
-            "bytes": [r[0] for r in data],
+            "block_size": BLOCK_SIZE,
+            "storage_rows": db.execute("SELECT COUNT(*) FROM file_blocks").fetchone()[0],
+            "legacy_rows": db.execute("SELECT COUNT(*) FROM file_bytes").fetchone()[0],
+            "bytes": list(read_image(db)),
             "locks": [lock_dict(r, now_ts) for r in locks],
             "events": [{"ts": e["ts"], "agent": e["agent"], "action": e["action"],
                         "detail": e["detail"]} for e in events],
@@ -435,6 +511,7 @@ PAGE = r"""<!doctype html>
  input{padding:3px 6px;font-family:ui-monospace,monospace;border:1px solid #ccc;border-radius:4px}
  table.hex{font-family:ui-monospace,monospace;font-size:12px;border-collapse:collapse}
  table.hex td{padding:1px 4px;text-align:center;border:1px solid #eee;min-width:20px}
+ table.hex tr.blk td{border-top:2px solid #b9bdc9}
  td.off{color:#888;background:#fafafa}
  td.ascii{color:#555;border-left:2px solid #ccc;letter-spacing:1px}
  .bA{background:#cfe0ff} .bB{background:#c9efd6} .bX{background:#e2d9f3}
@@ -467,6 +544,7 @@ PAGE = r"""<!doctype html>
     <span><span class="chip" style="background:#cfe0ff"></span>代理 A 持有</span>
     <span><span class="chip" style="background:#c9efd6"></span>代理 B 持有</span>
     <span><span class="chip" style="background:#ffd9a0"></span>重启暂留(grace)</span>
+    <span>粗线 = 存储块边界</span>
   </div>
 </div>
 
@@ -550,7 +628,7 @@ function agentPanel(a){
 }
 
 function renderHex(st){
-  const size = st.file_size, cov = new Array(size).fill("");
+  const size = st.file_size, bs = st.block_size || 4096, cov = new Array(size).fill("");
   for (const l of st.locks){
     if (l.state !== "active" && l.state !== "grace") continue;
     const cls = l.state === "grace" ? "grace"
@@ -559,7 +637,8 @@ function renderHex(st){
   }
   let html = '<table class="hex">';
   for (let row = 0; row < size; row += 16){
-    html += `<tr><td class="off">${row.toString(16).padStart(4,"0")}</td>`;
+    html += (row % bs === 0 ? '<tr class="blk">' : '<tr>') +
+            `<td class="off">${row.toString(16).padStart(4,"0")}</td>`;
     let ascii = "";
     for (let i = row; i < row + 16 && i < size; i++){
       const v = st.bytes[i];
@@ -606,7 +685,9 @@ async function refresh(){
     const r = await fetch("/api/state");
     const st = await r.json();
     document.getElementById("meta").textContent =
-      `镜像 ${st.file_size} 字节 · 重启暂留 ${st.grace_seconds}s · 区间左闭右开 [start, end)`;
+      `镜像 ${st.file_size} 字节 · 数据行数 ${st.storage_rows}` +
+      (st.legacy_rows ? `(另有旧逐字节表 ${st.legacy_rows} 行)` : "") +
+      ` · 块 ${st.block_size}B · 重启暂留 ${st.grace_seconds}s · 区间左闭右开 [start, end)`;
     document.getElementById("clock").textContent =
       new Date(st.now * 1000).toLocaleTimeString("zh-CN", {hour12:false});
     renderHex(st); renderLocks(st); renderLog(st);
